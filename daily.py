@@ -117,10 +117,16 @@ async def main(args):
                 return s, await nse.history(s, 15)
             except Exception as e:
                 failed.append(s)
-                print("history failed:", s, type(e).__name__)
+                if len(failed) <= 10:
+                    print(f"history failed: {s}: {e}", flush=True)
                 return s, []
 
         data = dict(await asyncio.gather(*(load(s) for s in names)))
+        if failed:  # one more pass for the stragglers
+            print(f"retrying {len(failed)} stocks", flush=True)
+            await asyncio.sleep(120)
+            nse.streak, retry, failed[:] = 0, list(failed), []
+            data.update(await asyncio.gather(*(load(s) for s in retry)))
         if not names or len(failed) > .05 * len(names):
             sys.exit(f"incomplete data: {len(failed)} of {len(names)} stocks failed")
         data = {s: b for s, b in data.items() if b and b[-1]["date"] == day and P.tradable(b)}

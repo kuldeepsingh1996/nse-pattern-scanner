@@ -1,39 +1,127 @@
 """NSE's public MCP servers: universe, history (with a local cache), corporate actions.
-NSE terms limit this data to informational, non-commercial use."""
-import asyncio, gzip, json, os, string
+NSE terms limit this data to informational, non-commercial use.
+
+A small MCP-over-HTTP client of our own: it paces requests, waits when NSE refuses,
+opens a new session when one expires, and reports why a request failed."""
+import asyncio, gzip, json, os, string, threading, time
 from datetime import date
-from mcp import Client
+
+import requests
 
 URLS = {"eod": "https://mcp.nseindia.in/bhavcopy/cm/mcp", "live": "https://mcp.nseindia.in/cmmkt/mcp"}
 KEEP = ("date", "open", "high", "low", "close", "volume", "totalTradedValue", "series")
+INTERVAL = 0.25    # seconds between request starts (4 per second at most)
+ATTEMPTS = 6
+MAX_STREAK = 40    # this many failures in a row means NSE is not answering: stop
+
+
+class NSEDown(RuntimeError):
+    pass
 
 
 class NSE:
-    def __init__(self, parallel=4):
+    def __init__(self, parallel=3):
         self.gate = asyncio.Semaphore(parallel)
+        self.lock = threading.Lock()
+        self.local = threading.local()
+        self.sessions = {}
+        self.next_at = self.pause_until = 0.0
+        self.streak = self.ids = 0
 
     async def __aenter__(self):
-        self.c = {k: Client(u, read_timeout_seconds=60) for k, u in URLS.items()}
-        for c in self.c.values():
-            await c.__aenter__()
         return self
 
     async def __aexit__(self, *a):
-        for c in reversed(list(self.c.values())):
-            await c.__aexit__(*a)
+        pass  # no HTTP DELETE: NSE's front end rejects it
+
+    def _wait(self):
+        with self.lock:
+            at = max(time.monotonic(), self.next_at, self.pause_until)
+            self.next_at = at + INTERVAL
+        time.sleep(max(0, at - time.monotonic()))
+
+    def _post(self, server, payload, session=None):
+        if not hasattr(self.local, "http"):
+            self.local.http = requests.Session()
+        headers = {"Accept": "application/json, text/event-stream",
+                   "User-Agent": "nse-pattern-scanner (personal, non-commercial)"}
+        if session:
+            headers["Mcp-Session-Id"] = session
+        self._wait()
+        return self.local.http.post(URLS[server], json=payload, headers=headers, timeout=60)
+
+    @staticmethod
+    def _message(r, ident):
+        if "text/event-stream" not in r.headers.get("content-type", ""):
+            return r.json()
+        for line in r.content.decode("utf-8").split("\n"):
+            if line.startswith("data:"):
+                m = json.loads(line[5:])
+                if m.get("id") == ident:
+                    return m
+        raise RuntimeError("no reply in event stream")
+
+    def _id(self):
+        with self.lock:
+            self.ids += 1
+            return self.ids
+
+    def _session(self, server):
+        if server in self.sessions:
+            return self.sessions[server]
+        ident = self._id()
+        r = self._post(server, {"jsonrpc": "2.0", "id": ident, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "nse-pattern-scanner", "version": "1.0"}}})
+        r.raise_for_status()
+        reply = self._message(r, ident)
+        if "error" in reply:
+            raise RuntimeError(f"initialize: {reply['error'].get('message')}")
+        session = r.headers.get("Mcp-Session-Id")
+        self._post(server, {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                   session).raise_for_status()
+        self.sessions[server] = session
+        return session
+
+    def _once(self, server, tool, args):
+        session = self._session(server)
+        ident = self._id()
+        r = self._post(server, {"jsonrpc": "2.0", "id": ident, "method": "tools/call",
+                                "params": {"name": tool, "arguments": args}}, session)
+        if r.status_code >= 400:
+            if r.status_code in (400, 401, 403, 404) and self.sessions.get(server) == session:
+                self.sessions.pop(server, None)  # start a new session on the next try
+            wait = r.headers.get("Retry-After", "")
+            if wait.isdigit():
+                self.pause_until = time.monotonic() + min(int(wait), 300)
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]!r}")
+        reply = self._message(r, ident)
+        if "error" in reply:
+            self.sessions.pop(server, None)
+            raise RuntimeError(f"server error: {reply['error'].get('message')}")
+        result = reply["result"]
+        text = result["content"][0]["text"]
+        if result.get("isError"):
+            raise RuntimeError(f"tool error: {text[:200]}")
+        return json.loads(text)
 
     async def call(self, server, tool, **args):
-        for attempt in range(4):
+        for attempt in range(ATTEMPTS):
+            if self.streak >= MAX_STREAK:
+                raise NSEDown(f"NSE stopped answering ({self.streak} failures in a row)")
             try:
                 async with self.gate:
-                    r = await self.c[server].call_tool(tool, args)
-                if r.is_error:
-                    raise RuntimeError(r.content[0].text[:200])
-                return json.loads(r.content[0].text)
-            except Exception:
-                if attempt == 3:
+                    out = await asyncio.to_thread(self._once, server, tool, args)
+                self.streak = 0
+                return out
+            except Exception as e:
+                self.streak += 1
+                if self.streak <= 5:
+                    print(f"{tool} {args.get('symbol', '')}: {e}", flush=True)
+                if attempt == ATTEMPTS - 1:
                     raise
-                await asyncio.sleep(3 * 2 ** attempt)
+                pause = min(5 * 2 ** attempt, 120)  # everyone waits, not only this request
+                self.pause_until = max(self.pause_until, time.monotonic() + pause)
 
     async def universe(self):
         """Every listed mainboard and SME stock with today's traded value (Rs crore)."""

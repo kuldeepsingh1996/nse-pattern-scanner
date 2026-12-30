@@ -19,13 +19,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12", cache: pip}
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: .cache
           key: prices-${{ github.run_id }}
           restore-keys: prices-
       - run: pip install -r requirements.txt
-      - run: python test_tracker.py
+      - run: python test_tracker.py && python test_nse.py
       - run: python daily.py ${{ inputs.force && '--force' || '' }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -37,6 +37,12 @@ jobs:
           git add -A data 2>/dev/null || true
           git diff --cached --quiet || git commit -m "Daily scan data"
           git pull --rebase && git push
+      - name: Keep downloaded prices, even after a failure
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache
+          key: prices-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Alert on failure
         if: failure()
         env:

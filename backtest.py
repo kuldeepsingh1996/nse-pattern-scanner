@@ -4,7 +4,7 @@ import argparse, asyncio, csv, random
 from datetime import date, timedelta
 
 import patterns as P
-from nse import NSE
+from nse import NSE, NSEDown
 from tracker import Rec, evaluate, summarize
 
 
@@ -44,11 +44,15 @@ async def main(args):
             try:
                 bars = await nse.adjusted(sym, await nse.history(sym, 60))
                 results += trades(sym, bars)
+            except NSEDown:
+                raise  # never save results from a partial sample
             except Exception as e:
                 failed += 1
                 print("failed:", sym, type(e).__name__)
             if n % 25 == 0:
                 print(f"{n}/{len(names)} stocks, {len(results)} signals", flush=True)
+    if failed > .05 * len(names):
+        raise SystemExit(f"incomplete data: {failed} of {len(names)} stocks failed")
     split = (date.today() - timedelta(days=365)).isoformat()
     rows = []
     for period, part in (("in_sample", [x for x in results if x[0].date < split]),

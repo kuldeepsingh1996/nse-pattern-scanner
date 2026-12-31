@@ -1,7 +1,7 @@
 """Run after the close: track earlier picks, scan NSE, send the PDF to Telegram."""
 import argparse, asyncio, csv, os, re, sqlite3, sys
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import requests
@@ -31,6 +31,15 @@ def telegram(text, pdf=None):
         sys.exit(f"Telegram request failed: {type(e).__name__}")
     if not r.ok:
         sys.exit(f"Telegram rejected the message: HTTP {r.status_code} {r.json().get('description')}")
+
+
+def expected_session(now):
+    """The trading day a run is for. GitHub can start the 6 PM job after midnight,
+    so anything before 4 PM belongs to the previous weekday."""
+    d = now.date() - timedelta(days=now.hour < 16)
+    while d.weekday() > 4:
+        d -= timedelta(days=1)
+    return d.isoformat()
 
 
 def verdicts():
@@ -86,19 +95,22 @@ async def track(nse, db, today):
 
 
 async def main(args):
-    now = datetime.now(ZoneInfo("Asia/Kolkata"))
-    today = now.date().isoformat()
+    expected = expected_session(datetime.now(ZoneInfo("Asia/Kolkata")))
     os.makedirs("data", exist_ok=True)
+    if not args.force and os.path.exists(f"data/report_{expected}.pdf"):
+        return print(f"{expected} already reported")
     async with NSE() as nse:
         for attempt in range(4):
             last = (await nse.history("RELIANCE", 3))[-1]["date"]
-            if last == today or args.force or now.weekday() > 4:
+            if last >= expected or args.force:
                 break
             if attempt < 3:
                 await asyncio.sleep(1200)
-        if last != today and not args.force:
-            if now.weekday() <= 4:
-                telegram(f"No report: latest NSE data is {last}. Holiday, or data is late.")
+        if last < expected and not args.force:
+            marker = f"data/no_data_{expected}.txt"
+            if not os.path.exists(marker):  # backup runs must not repeat the message
+                telegram(f"No report for {expected}: latest NSE data is {last}. Holiday, or data is late.")
+                open(marker, "w").close()
             return
         day = last
         db = History("data/history.db")

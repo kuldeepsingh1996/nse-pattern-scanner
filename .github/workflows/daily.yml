@@ -1,7 +1,10 @@
 name: Daily scan
 on:
   schedule:
-    - cron: "30 12 * * 1-5"   # 6:00 PM IST, Monday to Friday
+    # GitHub often starts these late. The later two are backups; a day already sent is skipped.
+    - cron: "17 12 * * 1-5"   # 5:47 PM IST
+    - cron: "47 13 * * 1-5"   # 7:17 PM IST
+    - cron: "17 15 * * 1-5"   # 8:47 PM IST
   workflow_dispatch:
     inputs:
       force:

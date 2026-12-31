@@ -21,5 +21,5 @@ If the push step fails, set Settings > Actions > General > Workflow permissions 
 - Large/Mid/Small/Micro is based on traded value, not market cap.
 - Weekly setups are checked on Fridays only.
 - Splits and bonuses are adjusted; demergers and rights issues are not.
-- GitHub may start scheduled runs late. The first run downloads history and is much slower.
+- GitHub may start scheduled runs hours late; three triggers reduce, but don't remove, that risk. The first run downloads history and is much slower.
 - NSE's terms limit the data to informational, non-commercial use.
